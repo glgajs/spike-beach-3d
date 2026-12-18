@@ -1,0 +1,14 @@
+﻿SPIKE BEACH 3D · 3v3 沙滩排球
+================================
+
+【在电脑上直接玩】
+  双击 index.html（或直接双击 volleyball3d.html），用 Edge / Chrome 打开。
+  支持键鼠；手机请用下面的在线方式。
+
+【发给朋友】
+  方式 1（最省事）：把这个文件夹压缩成 zip 发过去，对方解压后双击 index.html。
+  方式 2（在线，手机也能玩）：把整个文件夹拖到 https://app.netlify.com/drop ，
+          几秒后得到一个 https 链接，发给朋友即可（免费、无需命令行）。
+  方式 3（Gitee Pages）：见工作区里的 upload-to-gitee.ps1。
+
+说明：全部离线可用，不需要联网；成绩/皮肤/设置存在浏览器本地。

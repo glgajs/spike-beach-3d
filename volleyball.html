@@ -1,0 +1,1823 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPIKE BEACH · 沙滩排球</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#07040d;overflow:hidden;
+    font-family:"Trebuchet MS","Microsoft YaHei","PingFang SC",sans-serif}
+  #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(circle at 50% 42%,#1b1233 0%,#07040d 72%)}
+  canvas{display:block;border-radius:14px;touch-action:none;
+    box-shadow:0 30px 80px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.06)}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="game"></canvas></div>
+<script>
+/* =========================================================================
+   SPIKE BEACH — 沙滩排球 (核心循环 Demo)
+   -------------------------------------------------------------------------
+   核心循环 CORE LOOP
+     发球 SERVE ──► 往返 RALLY ──► 得分 POINT ──► 发球 ...
+                       │
+                       ├─ 直接回球：任意一拍都能打过网（空中高点 = 扣杀）
+                       └─ 按住 S/↓：起球留在本场 → 二传 → 第三拍扣杀
+
+   状态机 STATE:  serve ──► rally ──► point ──► serve ... ──► over
+   规则 RULES:    每边最多 3 拍；球落地/出界/挂网 → 对方得分；
+                  先到 15 分且领先 2 分获胜，17 分封顶。
+   ========================================================================= */
+(function () {
+'use strict';
+
+/* ------------------------------- 常量 ---------------------------------- */
+const W = 1280, H = 720;
+const FLOOR = 640;                    // 地面
+const NET_X = 640, NET_TOP = 496;     // 球网
+const COURT_L = 110, COURT_R = 1170;  // 端线（此范围外为界外）
+const BALL_R = 15, BALL_G = 1900;
+const PLR_H = 104, PLR_ACC = 5600, PLR_MAX = 430, PLR_FRICTION = 4600;
+const COYOTE = 0.10;                      // 离地后仍可起跳的宽容时间
+const JUMP_V = 930, PLR_G = 2400;
+const WIN_SCORE = 15, HARD_CAP = 17;
+
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const other = s => (s === 'left' ? 'right' : 'left');
+const approach = (v, target, step) =>
+  v < target ? Math.min(v + step, target) : Math.max(v - step, target);
+
+const DIFF = {
+  easy:   { speed: 330, react: 0.55, err: 110, serveErr: 0.14, quality: 0.70, name: '轻松' },
+  normal: { speed: 420, react: 0.30, err: 62,  serveErr: 0.07, quality: 0.86, name: '标准' },
+  hard:   { speed: 515, react: 0.15, err: 30,  serveErr: 0.02, quality: 0.94, name: '硬核' }
+};
+const DIFF_ORDER = ['easy', 'normal', 'hard'];
+
+// 可调参数（便于平衡性验证）
+const TUNE = {
+  spikeT: 0.44,       // 扣杀飞行时间（越小越快）
+  spikeDist: 300,     // 扣杀落点离网距离
+  aiRange: 88,        // AI 击球半径
+  humanRange: 100,    // 玩家击球半径（略大 = 操作容错）
+  aiAttackOut: 0.5,   // AI 扣杀失误时“打长线”的概率（否则挂网）
+  shank: 1            // 一传/二传失误幅度倍率
+};
+
+/* ------------------------------- 音效 ---------------------------------- */
+const Sfx = {
+  ac: null, master: null, muted: false, dead: false,
+  init() {
+    if (this.ac || this.dead) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { this.dead = true; return; }
+    try {
+      this.ac = new AC();
+      this.master = this.ac.createGain();
+      this.master.gain.value = 0.5;
+      this.master.connect(this.ac.destination);
+    } catch (e) { this.dead = true; }
+  },
+  tone(freq, dur, type, vol, slide) {
+    if (!this.ac || this.muted) return;
+    const t = this.ac.currentTime;
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, slide), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq, q) {
+    if (!this.ac || this.muted) return;
+    const t = this.ac.currentTime;
+    const len = Math.max(1, Math.floor(this.ac.sampleRate * dur));
+    const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ac.createBufferSource(); src.buffer = buf;
+    const f = this.ac.createBiquadFilter();
+    f.type = 'bandpass'; f.frequency.value = freq || 900; f.Q.value = q || 0.8;
+    const g = this.ac.createGain(); g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start(t);
+  },
+  hit(kind) {
+    if (kind === 'spike') { this.noise(0.14, 0.5, 1500, 0.7); this.tone(160, 0.12, 'square', 0.16, 70); }
+    else if (kind === 'set') this.tone(420, 0.07, 'sine', 0.12, 300);
+    else if (kind === 'serve') { this.noise(0.1, 0.35, 1100, 0.9); this.tone(200, 0.1, 'square', 0.12, 90); }
+    else { this.noise(0.08, 0.3, 900, 0.9); this.tone(260, 0.06, 'sine', 0.1, 170); }
+  },
+  bounce() { this.tone(140, 0.1, 'sine', 0.14, 60); },
+  net() { this.noise(0.12, 0.18, 500, 1.6); },
+  jump() { this.tone(300, 0.06, 'sine', 0.05, 420); },
+  whistle() { this.tone(1750, 0.12, 'square', 0.08, 1600); setTimeout(() => this.tone(2100, 0.16, 'square', 0.07, 1800), 130); },
+  point() { [523, 659, 784].forEach((f, i) => setTimeout(() => this.tone(f, 0.16, 'triangle', 0.12), i * 70)); },
+  perfect() { this.tone(1046, 0.09, 'triangle', 0.1); setTimeout(() => this.tone(1568, 0.14, 'triangle', 0.09), 65); },
+  tick() { this.tone(900, 0.03, 'square', 0.03); },
+  lose() { [392, 330, 262].forEach((f, i) => setTimeout(() => this.tone(f, 0.22, 'triangle', 0.1), i * 110)); }
+};
+
+/* ------------------------------- 画布 ---------------------------------- */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  const s = Math.min((window.innerWidth - 24) / W, (window.innerHeight - 24) / H);
+  canvas.style.width = Math.round(W * s) + 'px';
+  canvas.style.height = Math.round(H * s) + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+/* -------------------------------- 状态 --------------------------------- */
+const G = {
+  mode: 'demo',          // demo(菜单演示) | match
+  state: 'serve',        // serve | rally | point | over
+  diff: 'normal',
+  paused: false,
+  t: 0,
+  scores: { left: 0, right: 0 },
+  server: 'left',
+  touches: 1, touchSide: 'left', lastTouch: 'left', lastPlayer: null,
+  serveLand: false, serveClock: 0, serveTimer: 0, serveCharge: 0, serveDir: 1, charging: false,
+  rally: 0, crosses: 0, pointTimer: 0, pointSide: null,
+  winner: null, banner: null, shake: 0, flash: 0,
+  hitStop: 0, slowT: 0, lastTick: 0,
+  stats: { points: 0, rallies: 0, maxRally: 0, rallySum: 0, aces: 0, spikes: 0, faults: 0, pointsLeft: 0, pointsRight: 0, reasons: {} }
+};
+
+const ball = { x: 300, y: 500, vx: 0, vy: 0, rot: 0, spin: 0, squash: 0, squashA: 0, trail: [] };
+
+function makePlayer(side) {
+  const sg = side === 'left' ? 1 : -1;
+  return {
+    side, sg, dir: sg,
+    x: side === 'left' ? 320 : 960, y: FLOOR, vx: 0, vy: 0,
+    w: 30, h: PLR_H, onGround: true, coyote: 0,
+    hitCd: 0, swing: 0, runPhase: 0, hitBuf: 0,
+    aiReact: 0, aiHold: 0
+  };
+}
+const P = { left: makePlayer('left'), right: makePlayer('right') };
+
+const input = { left: false, right: false, jumpBuf: 0, hitBuf: 0, hitHeld: false, aim: 0, soft: false };
+
+const particles = [];
+const floats = [];
+const rings = [];
+const STARS = Array.from({ length: 54 }, () => ({
+  x: Math.random() * W, y: Math.random() * 360,
+  r: Math.random() * 1.5 + 0.4, a: Math.random() * 0.5 + 0.15, p: Math.random() * 6.28
+}));
+
+/* ------------------------------- 输入 ---------------------------------- */
+function isTyping(e) {
+  return e.target && /INPUT|TEXTAREA/.test(e.target.tagName || '');
+}
+window.addEventListener('keydown', e => {
+  if (isTyping(e)) return;
+  const k = e.code;
+  if (['Space', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  Sfx.init();
+
+  if (G.mode === 'demo') {
+    if (k === 'Digit1' || k === 'Numpad1') G.diff = 'easy';
+    if (k === 'Digit2' || k === 'Numpad2') G.diff = 'normal';
+    if (k === 'Digit3' || k === 'Numpad3') G.diff = 'hard';
+    if (k === 'Space' || k === 'Enter') startMatch(G.diff);
+    return;
+  }
+  if (G.state === 'over') {
+    if (k === 'Digit1' || k === 'Numpad1') { G.diff = 'easy'; startMatch(G.diff); return; }
+    if (k === 'Digit2' || k === 'Numpad2') { G.diff = 'normal'; startMatch(G.diff); return; }
+    if (k === 'Digit3' || k === 'Numpad3') { G.diff = 'hard'; startMatch(G.diff); return; }
+    if (k === 'Space' || k === 'Enter' || k === 'KeyR') startMatch(G.diff);
+    return;
+  }
+  if (k === 'Escape' || k === 'KeyP') { G.paused = !G.paused; return; }
+  if (k === 'KeyM') { G.muted = !G.muted; Sfx.muted = G.muted; return; }
+  if (k === 'KeyR') { startMatch(G.diff); return; }
+  if (G.paused) return;
+
+  if (k === 'ArrowLeft' || k === 'KeyA') input.left = true;
+  if (k === 'ArrowRight' || k === 'KeyD') input.right = true;
+  if (k === 'KeyS' || k === 'ArrowDown') input.soft = true;
+  if (k === 'Space' || k === 'ArrowUp' || k === 'KeyW') input.jumpBuf = 0.16;
+  if (k === 'KeyJ' || k === 'KeyK') {
+    input.hitHeld = true;
+    if (G.state === 'rally') {
+      input.hitBuf = 0.22;
+      input.aim = (input.right ? 1 : 0) - (input.left ? 1 : 0);   // 按键瞬间锁定瞄准方向
+    }
+  }
+});
+window.addEventListener('keyup', e => {
+  const k = e.code;
+  if (k === 'ArrowLeft' || k === 'KeyA') input.left = false;
+  if (k === 'ArrowRight' || k === 'KeyD') input.right = false;
+  if (k === 'KeyS' || k === 'ArrowDown') input.soft = false;
+  if (k === 'KeyJ' || k === 'KeyK') input.hitHeld = false;
+});
+window.addEventListener('blur', () => { input.left = input.right = false; input.hitHeld = false; input.soft = false; });
+
+canvas.addEventListener('pointerdown', e => {
+  Sfx.init();
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (W / r.width);
+  const y = (e.clientY - r.top) * (H / r.height);
+  if (G.mode === 'demo') {
+    for (let i = 0; i < 3; i++) {
+      const b = diffRect(i);
+      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+        G.diff = DIFF_ORDER[i]; return;
+      }
+    }
+    startMatch(G.diff);
+  } else if (G.state === 'over' || G.paused) {
+    startMatch(G.diff);
+  } else {
+    input.hitHeld = true;
+    if (G.state === 'rally') {
+      input.hitBuf = 0.22;
+      input.aim = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    }
+  }
+});
+canvas.addEventListener('pointerup', () => { input.hitHeld = false; });
+canvas.addEventListener('pointercancel', () => { input.hitHeld = false; });
+
+/* --------------------------- 流程 / 状态机 ------------------------------ */
+function resetMatch() {
+  G.scores.left = G.scores.right = 0;
+  G.winner = null;
+  G.banner = null;
+  G.pointSide = null;
+  G.rally = 0; G.crosses = 0;
+  G.stats = { points: 0, rallies: 0, maxRally: 0, rallySum: 0, aces: 0, spikes: 0, faults: 0, pointsLeft: 0, pointsRight: 0, reasons: {} };
+  particles.length = 0; floats.length = 0; rings.length = 0;
+  input.hitBuf = 0; input.jumpBuf = 0;
+}
+
+function startMatch(diff) {
+  G.diff = diff || G.diff;
+  G.mode = 'match';
+  G.paused = false;
+  resetMatch();
+  startServe('left');
+  Sfx.whistle();
+}
+
+function startDemo() {
+  G.mode = 'demo';
+  resetMatch();
+  startServe(Math.random() < 0.5 ? 'left' : 'right');
+}
+
+function startServe(side) {
+  G.server = side;
+  G.state = 'serve';
+  G.touches = 1; G.touchSide = side; G.lastTouch = side; G.lastPlayer = null;
+  G.serveLand = false;
+  G.serveCharge = 0; G.serveDir = 1; G.charging = false;
+  G.serveClock = 0;
+  G.serveTimer = rnd(0.9, 1.6);
+  G.rally = 0; G.crosses = 0;
+  G.pointTimer = 0;
+
+  const L = P.left, R = P.right;
+  L.x = side === 'left' ? 178 : 430;
+  R.x = side === 'right' ? 1102 : 900;
+  for (const p of [L, R]) {
+    p.y = FLOOR; p.vx = p.vy = 0; p.onGround = true;
+    p.hitCd = 0; p.swing = 0; p.hitBuf = 0; p.aiReact = 0;
+  }
+  ball.x = (side === 'left' ? L.x : R.x) + (side === 'left' ? 1 : -1) * 26;
+  ball.y = FLOOR - 120;
+  ball.vx = ball.vy = 0; ball.rot = 0; ball.spin = 0; ball.trail.length = 0;
+}
+
+function stickBallToServer() {
+  const p = P[G.server];
+  ball.x = p.x + p.sg * 26;
+  ball.y = FLOOR - 120 + Math.sin(G.t * 3) * 2.5;
+  ball.vx = ball.vy = 0;
+}
+
+function doServe(power) {
+  const p = P[G.server];
+  const sg = p.sg;
+  const d = DIFF[G.diff];
+  const isAI = !(G.mode === 'match' && G.server === 'left');
+
+  ball.x = p.x + sg * 28;
+  ball.y = FLOOR - 122;
+
+  const depth = clamp(0.35 + power * 0.55, 0, 1);
+  let tx = sg > 0
+    ? lerp(NET_X + 170, COURT_R - 40, depth)
+    : lerp(COURT_L + 40, NET_X - 170, depth);
+  tx += rnd(-24, 24);
+
+  // AI 发球失误（给玩家送分）
+  if (isAI && Math.random() < d.serveErr) tx += sg * rnd(300, 400);
+
+  const T = 1.5 - power * 0.6;
+  launchOver(tx, FLOOR - BALL_R, T, 46);
+
+  p.hitCd = 0.5;
+  p.swing = 0.3;
+  p.vy = -250; p.onGround = false; p.coyote = 0;   // 发球小跳，读作“发力”
+  puff(p.x, FLOOR, 6);
+  G.state = 'rally';
+  G.serveLand = true;
+  G.touches = 1; G.touchSide = G.server; G.lastTouch = G.server; G.lastPlayer = p;
+  G.rally = 1; G.crosses = 0;
+  G.serveCharge = 0; G.charging = false;
+  ball.trail.length = 0;
+  addBurst(ball.x, ball.y, '#ffe9b8', 10, 170);
+  addRing(ball.x, ball.y, '#ffe6a0', 1.0);
+  G.shake = Math.max(G.shake, 5);
+  Sfx.hit('serve');
+}
+
+function awardPoint(side, reason) {
+  if (G.state !== 'rally') return;
+  G.scores[side]++;
+  G.stats.points++;
+  G.stats.rallies++;
+  G.stats.rallySum += G.rally;
+  G.stats.maxRally = Math.max(G.stats.maxRally, G.rally);
+  G.stats.reasons[reason] = (G.stats.reasons[reason] || 0) + 1;
+  if (side === 'left') G.stats.pointsLeft++; else G.stats.pointsRight++;
+  if (reason === 'ACE！') G.stats.aces++;
+
+  G.state = 'point';
+  G.pointSide = side;
+  G.pointTimer = 2.15;
+  G.banner = { text: reason, sub: (side === 'left' ? '你得分' : 'AI 得分'), t: 2.0, max: 2.0, color: side === 'left' ? '#6ef2c8' : '#ff8095' };
+  G.shake = 12; G.flash = 0.5;
+  addFloat(ball.x, FLOOR - 90, '+1', side === 'left' ? '#6ef2c8' : '#ff8095', 34);
+
+  const s = G.scores[side], o = G.scores[other(side)];
+  if ((s >= WIN_SCORE && s - o >= 2) || s >= HARD_CAP) { G.winner = side; G.slowT = 1.3; }
+
+  if (side === 'left') Sfx.point(); else Sfx.lose();
+}
+
+function afterPoint() {
+  if (G.winner) {
+    if (G.mode === 'demo') { resetMatch(); startServe(Math.random() < 0.5 ? 'left' : 'right'); return; }
+    G.state = 'over';
+    G.banner = null;
+    Sfx.whistle();
+    return;
+  }
+  startServe(G.pointSide);
+}
+
+/* ------------------------------ 物理辅助 ------------------------------- */
+function launchTo(tx, ty, T) {
+  ball.vx = (tx - ball.x) / T;
+  ball.vy = (ty - ball.y - 0.5 * BALL_G * T * T) / T;
+}
+
+// 保证球能过网的抛射（自动抬高弧线）
+function launchOver(tx, ty, baseT, minClear) {
+  const crosses = (ball.x < NET_X && tx > NET_X) || (ball.x > NET_X && tx < NET_X);
+  let chosen = null, fallback = null;
+  for (const m of [1, 1.16, 1.34, 1.55, 1.8]) {
+    const T = baseT * m;
+    const vx = (tx - ball.x) / T;
+    const vy = (ty - ball.y - 0.5 * BALL_G * T * T) / T;
+    const cand = { vx, vy };
+    fallback = cand;
+    if (!crosses) { chosen = cand; break; }
+    if (Math.abs(vx) < 1) continue;
+    const tc = (NET_X - ball.x) / vx;
+    if (tc < 0 || tc > T) { chosen = cand; break; }
+    const yc = ball.y + vy * tc + 0.5 * BALL_G * tc * tc;
+    if (yc < NET_TOP - minClear) { chosen = cand; break; }
+  }
+  const v = chosen || fallback;
+  ball.vx = v.vx; ball.vy = v.vy;
+}
+
+function predictLanding() {
+  const a = 0.5 * BALL_G, b = ball.vy, c = ball.y - (FLOOR - BALL_R);
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const t = (-b + Math.sqrt(disc)) / (2 * a);
+  if (t < 0 || t > 6) return null;
+  return { x: ball.x + ball.vx * t, t };
+}
+
+/* ------------------------------ 击球 ----------------------------------- */
+function isAIPlayer(p) { return G.mode === 'demo' || p.side === 'right'; }
+
+function canHitBall(p) {
+  if (p.hitCd > 0) return false;
+  if (G.touchSide === p.side && G.touches >= 3) return false;
+  if (ball.vy < -270) return false;                 // 上升太快时打不到
+  const over = p.onGround ? 4 : 26;
+  if (p.side === 'left' ? ball.x > NET_X + over : ball.x < NET_X - over) return false;
+  const hx = p.x;
+  const hy = p.y - p.h * 0.9 - (p.onGround ? 0 : 14);
+  const r = isAIPlayer(p) ? TUNE.aiRange : TUNE.humanRange;
+  const dx = ball.x - hx, dy = ball.y - hy;
+  return dx * dx + dy * dy < r * r;
+}
+
+function doHit(p, aim, forcedTx, intent) {
+  const next = (G.touchSide === p.side ? G.touches + 1 : 1);
+  const d = DIFF[G.diff];
+  const ai = isAIPlayer(p);
+  const jitter = ai ? d.err : 0;
+  const inSpeed = Math.hypot(ball.vx, ball.vy);
+  const digError = inSpeed > 950 ? 0.24 : 0;   // 接重扣更容易失误
+  const mishit = ai && Math.random() < (1 - d.quality + digError);
+
+  const ownMin = p.side === 'left' ? COURT_L + 50 : NET_X + 80;
+  const ownMax = p.side === 'left' ? NET_X - 80 : COURT_R - 50;
+  const oppMin = p.side === 'left' ? NET_X + 120 : COURT_L + 70;
+  const oppMax = p.side === 'left' ? COURT_R - 70 : NET_X - 120;
+
+  // 出球意图：over = 直接打回对方，setup = 起球留在本场组织
+  // 玩家默认 over，按住 S/↓ 改为 setup；第三拍无论按什么都必须过网。
+  let mode;
+  if (next >= 3) mode = 'over';
+  else if (ai) mode = 'setup';
+  else mode = intent === 'setup' ? 'setup' : 'over';
+
+  let kind = 'pass', label = '一传', tx, T, perfect = false;
+
+  if (mode === 'over') {
+    const airborne = !p.onGround;
+    const high = ball.y < NET_TOP - 8;
+    tx = forcedTx != null
+      ? forcedTx
+      : clamp(NET_X + p.sg * (TUNE.spikeDist + aim * 240) + rnd(-jitter, jitter) * 0.6, oppMin, oppMax);
+
+    if (mishit && airborne && high) {
+      // AI 扣杀失误：打长线出界 / 挂网
+      if (Math.random() < TUNE.aiAttackOut) {
+        tx = clamp(tx + p.sg * rnd(240, 360), 40, W - 40);
+        kind = 'spike'; label = '出界…'; T = TUNE.spikeT;
+        launchTo(tx, FLOOR - BALL_R, T);
+      } else {
+        kind = 'spike'; label = '挂网…'; T = TUNE.spikeT;
+        launchTo(NET_X + p.sg * 40, FLOOR - BALL_R, T);
+      }
+    } else if (airborne && high) {
+      // 击球点越高 = 扣杀质量越好；玩家打到高点触发 PERFECT
+      perfect = !ai && ball.y < NET_TOP - 76;
+      kind = 'spike'; label = perfect ? 'PERFECT!' : '扣杀！';
+      T = TUNE.spikeT * (perfect ? 0.9 : 1);
+      launchTo(tx, FLOOR - BALL_R, T);
+      G.stats.spikes++;
+    } else {
+      kind = 'attack';
+      label = next <= 1 ? '回球' : '进攻';
+      T = next <= 1 ? 0.95 : 0.85;
+      launchOver(tx, FLOOR - BALL_R, T, 34);
+    }
+  } else if (next === 2) {
+    kind = 'set'; label = '二传';
+    tx = clamp(NET_X - p.sg * (140 - aim * 50) + rnd(-jitter, jitter) * 0.4, ownMin, ownMax);
+    if (mishit) tx = clamp(p.x + p.sg * rnd(-160, 300) * TUNE.shank, ownMin, ownMax);
+    T = (mishit ? 0.9 : 1.15) + rnd(-0.05, 0.05);
+    launchTo(tx, FLOOR - BALL_R, T);
+  } else {
+    kind = 'pass'; label = '一传';
+    tx = clamp(p.x + p.sg * (170 + aim * 90) + rnd(-jitter, jitter) * 0.4, ownMin, ownMax);
+    if (mishit) tx = clamp(p.x + p.sg * rnd(-170, 340) * TUNE.shank, ownMin, ownMax);
+    T = (mishit ? 0.82 : 1.02) + rnd(-0.05, 0.05);
+    launchTo(tx, FLOOR - BALL_R, T);
+  }
+
+  p.hitCd = 0.33;
+  p.swing = 0.28;
+  if (G.debugLog) G.debugLog.push({
+    t: +G.t.toFixed(2), side: p.side, kind, next, tx: Math.round(tx), T: +T.toFixed(2),
+    bx: Math.round(ball.x), by: Math.round(ball.y), air: !p.onGround, perfect
+  });
+  G.touches = next;
+  G.touchSide = p.side;
+  G.lastTouch = p.side;
+  G.lastPlayer = p;
+  G.serveLand = false;
+  G.rally++;
+  ball.trail.length = 0;
+  ball.spin = ball.vx * 0.02;
+
+  // —— 打击感：顿帧 / 挤压 / 冲击环 / 粒子 / 音效 ——
+  ball.squash = 1;
+  ball.squashA = Math.atan2(ball.vy, ball.vx);
+  const heavy = kind === 'spike' || kind === 'attack';
+  G.hitStop = perfect ? 0.085 : (kind === 'spike' ? 0.055 : (kind === 'attack' ? 0.035 : 0.012));
+  addRing(ball.x, ball.y, perfect ? '#ffe6a0' : '#ffffff', perfect ? 1.5 : (heavy ? 1.15 : 0.8));
+  addBurst(ball.x, ball.y, perfect ? '#ffe08a' : (kind === 'spike' ? '#ffd166' : '#fff6e0'),
+    perfect ? 26 : (kind === 'spike' ? 18 : 8),
+    perfect ? 520 : (kind === 'spike' ? 420 : 170));
+  addFloat(ball.x, ball.y - 34, label,
+    perfect ? '#ffe08a' : (kind === 'spike' ? '#ffd166' : '#ffffff'),
+    perfect ? 32 : (kind === 'spike' ? 26 : 18));
+  G.shake = Math.max(G.shake, perfect ? 16 : (kind === 'spike' ? 11 : 4));
+  if (perfect) { G.flash = 0.35; Sfx.perfect(); }
+  Sfx.hit(kind);
+}
+
+/* ------------------------------ 玩家更新 ------------------------------- */
+function humanControl(p, dt) {
+  input.hitBuf = Math.max(0, input.hitBuf - dt);
+  input.jumpBuf = Math.max(0, input.jumpBuf - dt);
+  const serving = (G.state === 'serve' && G.server === 'left');
+  let dir = 0;
+  if (input.left) dir -= 1;
+  if (input.right) dir += 1;
+  if (serving) dir = 0;
+  const targetV = dir * PLR_MAX;
+  p.vx = approach(p.vx, targetV, (dir !== 0 ? PLR_ACC : PLR_FRICTION) * dt);
+
+  // 起跳：地面 or 刚离地的 0.1s 宽容窗口（coyote time）
+  if (input.jumpBuf > 0 && (p.onGround || p.coyote > 0) && G.state !== 'point' && !serving) {
+    p.vy = -JUMP_V;
+    p.onGround = false;
+    p.coyote = 0;
+    input.jumpBuf = 0;
+    puff(p.x, FLOOR, 4);
+    Sfx.jump();
+  }
+  if (G.state === 'rally' && input.hitBuf > 0 && canHitBall(p)) {
+    doHit(p, input.aim, null, input.soft ? 'setup' : 'over');
+    input.hitBuf = 0;
+  }
+}
+
+function moveAI(p, target, speed, dt) {
+  const dx = target - p.x;
+  const desired = Math.abs(dx) < 8 ? 0 : clamp(dx * 9, -speed, speed);
+  p.vx = approach(p.vx, desired, 5200 * dt);
+}
+
+function aiControl(p, dt) {
+  const d = DIFF[G.diff];
+  p.aiReact = Math.max(0, p.aiReact - dt);
+
+  const home = NET_X - p.sg * 220;   // 左 420 / 右 860：防守准备位
+
+  if (G.state === 'serve') {
+    const target = (G.server === p.side) ? p.x : NET_X - p.sg * 200;
+    moveAI(p, target, d.speed * 0.8, dt);
+    return;
+  }
+  if (G.state !== 'rally') { moveAI(p, p.x, 0, dt); return; }
+
+  const mySide = p.side === 'left' ? ball.x < NET_X : ball.x > NET_X;
+  let target = home;
+
+  if (mySide) {
+    const land = predictLanding();
+    if (land) {
+      const inBounds = land.x > COURT_L + 10 && land.x < COURT_R - 10;
+      target = inBounds
+        ? clamp(land.x, p.side === 'left' ? COURT_L + 60 : NET_X + 40,
+                        p.side === 'left' ? NET_X - 40 : COURT_R - 60)
+        : NET_X - p.sg * 250;   // 界外球：让球出界
+    }
+  }
+  target = clamp(target, p.side === 'left' ? 110 : NET_X + 56, p.side === 'left' ? NET_X - 56 : W - 110);
+  // 反应时间内只能缓慢移动（模拟判断球路）
+  const reacting = p.aiReact > 0;
+  moveAI(p, target, d.speed * (reacting ? 0.72 : 1), dt);
+
+  // 起跳扣杀：二传后靠近网前，球下落到可击球高度
+  if (p.onGround && mySide && ball.vy > 0) {
+    const t = (G.touchSide === p.side ? G.touches : 0);
+    const nearNet = p.side === 'left' ? ball.x > NET_X - 320 : ball.x < NET_X + 320;
+    if (t >= 2 && nearNet && ball.y < 525 && ball.y > 255 && Math.abs(ball.x - p.x) < 175) {
+      p.vy = -JUMP_V; p.onGround = false;
+    }
+  }
+
+  if (canHitBall(p)) {
+    const next = (G.touchSide === p.side ? G.touches + 1 : 1);
+    let forced = null;
+    if (next >= 3) {
+      const oppX = P.left.x;
+      const oppMin = p.side === 'left' ? NET_X + 120 : COURT_L + 70;
+      const oppMax = p.side === 'left' ? COURT_R - 70 : NET_X - 120;
+      const mid = (oppMin + oppMax) / 2;
+      let aimX = oppX < mid ? oppMax - 40 : oppMin + 40;
+      aimX += rnd(-d.err, d.err);
+      forced = clamp(aimX, oppMin, oppMax);
+    }
+    doHit(p, 0, forced);
+  }
+}
+
+function updatePlayers(dt) {
+  for (const key of ['left', 'right']) {
+    const p = P[key];
+    p.hitCd = Math.max(0, p.hitCd - dt);
+    p.swing = Math.max(0, p.swing - dt);
+
+    if (G.mode === 'match' && key === 'left') humanControl(p, dt);
+    else aiControl(p, dt);
+
+    p.x += p.vx * dt;
+    const minX = p.side === 'left' ? 70 : NET_X + 34;
+    const maxX = p.side === 'left' ? NET_X - 34 : W - 70;
+    if (p.x < minX) { p.x = minX; p.vx = 0; }
+    if (p.x > maxX) { p.x = maxX; p.vx = 0; }
+
+    p.vy += PLR_G * dt;
+    p.y += p.vy * dt;
+    if (p.y >= FLOOR) {
+      if (!p.onGround) puff(p.x, FLOOR, 5);
+      p.y = FLOOR; p.vy = 0; p.onGround = true;
+      p.coyote = COYOTE;
+    } else {
+      p.onGround = false;
+      p.coyote = Math.max(0, p.coyote - dt);
+    }
+    p.runPhase += Math.abs(p.vx) * dt * 0.055;
+  }
+}
+
+/* ------------------------------- 球体 ---------------------------------- */
+function updateBall(dt, live) {
+  const prevX = ball.x;
+  const prevY = ball.y;
+
+  ball.vy += BALL_G * dt;
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+  ball.rot += ball.spin * dt * 0.5 + ball.vx * dt * 0.02;
+  if (ball.squash > 0) ball.squash = Math.max(0, ball.squash - dt * 7.5);
+
+  ball.trail.push({ x: prevX, y: prevY });
+  if (ball.trail.length > 16) ball.trail.shift();
+
+  // 球网碰撞（含高速穿透检测）
+  let netHit = false;
+  const inNetY = ball.y + BALL_R > NET_TOP && ball.y < FLOOR + 40;
+  const tunnel = (prevX < NET_X - 6 && ball.x > NET_X + 6) || (prevX > NET_X + 6 && ball.x < NET_X - 6);
+  if (inNetY && tunnel) {
+    ball.x = prevX < NET_X ? NET_X - BALL_R - 8 : NET_X + BALL_R + 8;
+    ball.vx *= -0.22; ball.vy *= 0.55;
+    netHit = true; G.shake = Math.max(G.shake, 5);
+    Sfx.net(); addBurst(NET_X, ball.y, '#ffffff', 6, 150);
+  } else if (inNetY && Math.abs(ball.x - NET_X) < BALL_R + 6) {
+    const fromLeft = prevX < NET_X;
+    if (ball.y < NET_TOP + BALL_R * 0.7 && ball.vy > -40) {
+      // 擦网带
+      ball.vy = -Math.abs(ball.vy) * 0.35 - 240;
+      ball.vx = (fromLeft ? -1 : 1) * Math.max(110, Math.abs(ball.vx) * 0.35);
+      ball.x = NET_X + (fromLeft ? -1 : 1) * (BALL_R + 9);
+      addBurst(NET_X, NET_TOP, '#fff', 8, 200);
+      Sfx.net();
+    } else {
+      ball.x = NET_X + (fromLeft ? -1 : 1) * (BALL_R + 9);
+      ball.vx = -ball.vx * 0.2;
+      ball.vy *= 0.5;
+      if (Math.abs(ball.vy) < 50) ball.vy = 70;
+      netHit = true; G.shake = Math.max(G.shake, 5);
+      Sfx.net(); addBurst(NET_X, ball.y, '#ffffff', 7, 160);
+    }
+  }
+
+  // 过网检测（重置触球次数）
+  if (live && !netHit && G.state === 'rally') {
+    const crossed = (prevX < NET_X && ball.x >= NET_X) || (prevX > NET_X && ball.x <= NET_X);
+    if (crossed) {
+      const newSide = ball.x < NET_X ? 'left' : 'right';
+      G.crosses++;
+      G.touchSide = newSide;
+      G.touches = 0;
+      G.rally++;
+      if (newSide === 'left') P.left.aiReact = DIFF[G.diff].react; else P.right.aiReact = DIFF[G.diff].react;
+      G.serveLand = false;
+    }
+  }
+
+  // 落地
+  if (ball.y + BALL_R >= FLOOR) {
+    ball.y = FLOOR - BALL_R;
+    if (Math.abs(ball.vy) > 120) {
+      puff(ball.x, FLOOR, 8); Sfx.bounce();
+      ball.squash = 0.8; ball.squashA = Math.PI / 2;
+    }
+    ball.vy = -ball.vy * 0.52;
+    ball.vx *= 0.82;
+    if (Math.abs(ball.vy) < 90) ball.vy = 0;
+    if (live) resolveFloor();
+  }
+
+  // 飞出屏幕
+  if (live && (ball.x < -80 || ball.x > W + 80)) {
+    const loser = G.lastTouch || (ball.x < 0 ? 'left' : 'right');
+    awardPoint(other(loser), '出界');
+  }
+}
+
+function resolveFloor() {
+  if (G.state !== 'rally') return;
+  const inCourt = ball.x > COURT_L && ball.x < COURT_R;
+  let winner;
+  if (inCourt) {
+    winner = ball.x < NET_X ? 'right' : 'left';
+  } else {
+    const loser = G.lastTouch || (ball.x < NET_X ? 'left' : 'right');
+    winner = other(loser);
+  }
+  const reason = !inCourt ? '出界'
+    : (G.serveLand && G.touchSide !== winner ? 'ACE！' : '落地得分');
+  awardPoint(winner, reason);
+}
+
+/* ------------------------------ 发球阶段 ------------------------------- */
+function updateServe(dt) {
+  const isHuman = (G.mode === 'match' && G.server === 'left');
+  const p = P[G.server];
+
+  if (isHuman) {
+    if (input.hitHeld && !G.charging) { G.charging = true; G.serveDir = 1; G.lastTick = 0; }
+    if (G.charging) {
+      G.serveCharge += G.serveDir * dt * 1.15;
+      if (G.serveCharge >= 1) { G.serveCharge = 1; G.serveDir = -1; }
+      if (G.serveCharge <= 0.02) { G.serveCharge = 0; G.serveDir = 1; }
+      const tick = Math.floor(G.serveCharge * 8);
+      if (tick !== G.lastTick) { G.lastTick = tick; Sfx.tick(); }
+      if (!input.hitHeld) {
+        G.charging = false;
+        doServe(clamp(G.serveCharge, 0.3, 1));
+        return;
+      }
+    }
+    G.serveClock += dt;
+    if (G.serveClock > 12) doServe(0.6);   // 防呆：自动发球
+  } else {
+    G.serveTimer -= dt;
+    G.serveCharge = clamp(1 - G.serveTimer / 1.6, 0, 1);
+    if (G.serveTimer <= 0) {
+      const d = DIFF[G.diff];
+      let power = rnd(0.45, 0.95);
+      if (G.diff === 'easy') power *= 0.85;
+      if (G.diff === 'hard') power = Math.max(power, 0.6);
+      doServe(power);
+    }
+  }
+}
+
+/* ------------------------------- 主步进 -------------------------------- */
+function step(dt) {
+  // 打击顿帧：命中瞬间冻结世界，只让粒子和震屏缓慢流动
+  if (G.hitStop > 0) {
+    G.hitStop -= dt;
+    G.t += dt * 0.18;
+    updateFx(dt * 0.22);
+    if (G.shake > 0) G.shake = Math.max(0, G.shake - 45 * dt);
+    return;
+  }
+  G.t += dt;
+  updateFx(dt);
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - 90 * dt);
+  if (G.flash > 0) G.flash = Math.max(0, G.flash - 2.6 * dt);
+  if (G.banner) { G.banner.t -= dt; if (G.banner.t <= 0) G.banner = null; }
+  if (G.paused) return;
+
+  if (G.state === 'serve') {
+    updateServe(dt);
+    updatePlayers(dt);
+    if (G.state === 'serve') stickBallToServer();
+  } else if (G.state === 'rally') {
+    updatePlayers(dt);
+    if (G.state === 'rally') updateBall(dt, true);
+  } else if (G.state === 'point') {
+    G.pointTimer -= dt;
+    updatePlayers(dt);
+    updateBall(dt, false);
+    if (G.pointTimer <= 0 && G.state === 'point') afterPoint();
+  } else if (G.state === 'over') {
+    updateBall(dt, false);
+  }
+}
+
+/* ------------------------------- 特效 ---------------------------------- */
+function addBurst(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = rnd(spd * 0.25, spd);
+    particles.push({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 40,
+      life: rnd(0.25, 0.6), max: 0.6, size: rnd(2, 4.5), color, grav: 900
+    });
+  }
+}
+function puff(x, y, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x: x + rnd(-14, 14), y: y - rnd(0, 8),
+      vx: rnd(-90, 90), vy: rnd(-170, -40),
+      life: rnd(0.3, 0.75), max: 0.75, size: rnd(2, 5), color: 'rgba(255,226,180,0.9)', grav: 500
+    });
+  }
+}
+function addFloat(x, y, text, color, size) {
+  floats.push({ x, y, text, color, size: size || 20, life: 0.95, max: 0.95, vy: -55 });
+}
+function addRing(x, y, color, size) {
+  rings.push({ x, y, color, size: size || 1, life: 0.34, max: 0.34 });
+}
+function updateFx(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.vy += p.grav * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.life -= dt;
+    if (f.life <= 0) { floats.splice(i, 1); continue; }
+    f.y += f.vy * dt;
+    f.vy *= 0.96;
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.life -= dt;
+    if (r.life <= 0) rings.splice(i, 1);
+  }
+}
+
+/* ================================ 渲染 ================================= */
+function rr(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || '700') + ' ' + size + 'px "Trebuchet MS","Microsoft YaHei","PingFang SC",sans-serif';
+  ctx.fillStyle = color;
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+function shadowText(str, x, y, size, color, align, blur, weight) {
+  ctx.save();
+  ctx.shadowColor = color;
+  ctx.shadowBlur = blur;
+  text(str, x, y, size, color, align, weight);
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (G.shake > 0.4) ctx.translate(rnd(-G.shake, G.shake) * 0.55, rnd(-G.shake, G.shake) * 0.55);
+
+  drawSky(G.t);
+  drawCourt(G.t);
+  drawLandingHint();
+  drawAimReticle();
+  drawNextAction();
+  drawPlayer(P.left, G.t);
+  drawPlayer(P.right, G.t);
+  drawNet(G.t);
+  drawBall(G.t);
+  drawRings();
+  drawParticles();
+  drawFloats();
+
+  ctx.restore();
+
+  // 暗角
+  const vg = ctx.createRadialGradient(W / 2, H / 2, 320, W / 2, H / 2, 820);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(6,2,14,0.55)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+
+  if (G.flash > 0) {
+    ctx.fillStyle = 'rgba(255,240,210,' + (G.flash * 0.18) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  drawHUD(G.t);
+
+  if (G.mode === 'demo') drawMenu(G.t);
+  else if (G.state === 'over') drawGameOver(G.t);
+  else if (G.paused) drawPause();
+}
+
+/* ------------------------------- 背景 ---------------------------------- */
+function drawSky(t) {
+  const sky = ctx.createLinearGradient(0, 0, 0, 470);
+  sky.addColorStop(0, '#171033');
+  sky.addColorStop(0.34, '#43265a');
+  sky.addColorStop(0.6, '#8f3f60');
+  sky.addColorStop(0.82, '#d9695b');
+  sky.addColorStop(1, '#ffb96b');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, 480);
+
+  // 星星
+  for (const s of STARS) {
+    const tw = 0.55 + Math.sin(t * 1.6 + s.p) * 0.45;
+    ctx.fillStyle = 'rgba(255,240,220,' + (s.a * tw) + ')';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 7); ctx.fill();
+  }
+
+  // 太阳
+  const sx = 930, sy = 352;
+  const glow = ctx.createRadialGradient(sx, sy, 20, sx, sy, 260);
+  glow.addColorStop(0, 'rgba(255,226,160,0.42)');
+  glow.addColorStop(0.45, 'rgba(255,150,95,0.16)');
+  glow.addColorStop(1, 'rgba(255,120,80,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(sx, sy, 260, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffcf82';
+  ctx.beginPath(); ctx.arc(sx, sy, 56, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,252,232,0.95)';
+  ctx.beginPath(); ctx.arc(sx, sy, 44, 0, 7); ctx.fill();
+
+  // 云
+  ctx.fillStyle = 'rgba(255,190,190,0.09)';
+  cloud(180, 120, 150, 26);
+  cloud(520, 86, 190, 22);
+  cloud(880, 140, 130, 18);
+
+  // 海
+  const sea = ctx.createLinearGradient(0, 428, 0, 570);
+  sea.addColorStop(0, '#7d3f6e');
+  sea.addColorStop(0.5, '#482a58');
+  sea.addColorStop(1, '#2a1a40');
+  ctx.fillStyle = sea;
+  ctx.fillRect(0, 428, W, 150);
+
+  // 海面反光
+  for (let i = 0; i < 26; i++) {
+    const yy = 436 + i * 5;
+    const w = 60 + Math.sin(t * 1.2 + i * 0.8) * 34 + i * 5;
+    ctx.fillStyle = 'rgba(255,200,140,' + (0.16 - i * 0.005) + ')';
+    ctx.fillRect(sx - w / 2, yy, w, 1.6);
+  }
+  ctx.fillStyle = 'rgba(255,210,160,0.3)';
+  ctx.fillRect(0, 428, W, 1.6);
+
+  // 棕榈剪影
+  palm(70, 566, 210, 0.02, 'rgba(28,14,38,0.92)', t);
+  palm(1210, 572, 190, -0.02, 'rgba(28,14,38,0.92)', t + 2);
+  palm(1150, 560, 130, -0.01, 'rgba(28,14,38,0.7)', t + 4);
+
+  // 沙滩
+  const sand = ctx.createLinearGradient(0, 500, 0, 720);
+  sand.addColorStop(0, '#f0c489');
+  sand.addColorStop(0.3, '#e2ac6d');
+  sand.addColorStop(0.75, '#cf9459');
+  sand.addColorStop(1, '#a96f3f');
+  ctx.beginPath();
+  ctx.moveTo(0, 556);
+  ctx.bezierCurveTo(200, 520, 420, 542, 640, 534);
+  ctx.bezierCurveTo(880, 526, 1080, 512, 1280, 544);
+  ctx.lineTo(W, H); ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fillStyle = sand;
+  ctx.fill();
+
+  // 沙滩高光
+  ctx.fillStyle = 'rgba(255,235,200,0.16)';
+  ctx.beginPath();
+  ctx.moveTo(0, 556);
+  ctx.bezierCurveTo(200, 520, 420, 542, 640, 534);
+  ctx.bezierCurveTo(880, 526, 1080, 512, 1280, 544);
+  ctx.lineTo(1280, 552);
+  ctx.bezierCurveTo(1080, 520, 880, 534, 640, 542);
+  ctx.bezierCurveTo(420, 550, 200, 528, 0, 564);
+  ctx.closePath();
+  ctx.fill();
+}
+function cloud(x, y, w, h) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, w * 0.5, h, 0, 0, 7);
+  ctx.ellipse(x - w * 0.28, y + h * 0.3, w * 0.3, h * 0.7, 0, 0, 7);
+  ctx.ellipse(x + w * 0.3, y + h * 0.25, w * 0.28, h * 0.6, 0, 0, 7);
+  ctx.fill();
+}
+function palm(x, baseY, h, lean, color, t) {
+  const sway = Math.sin(t * 0.7) * 2;
+  ctx.save();
+  ctx.translate(x, baseY);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 9;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(lean * 90 + sway, -h * 0.55, lean * 160 + sway * 2, -h);
+  ctx.stroke();
+  const tx = lean * 160 + sway * 2, ty = -h;
+  ctx.lineWidth = 6;
+  for (let i = 0; i < 7; i++) {
+    const a = -Math.PI / 2 + (i - 3) * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.quadraticCurveTo(
+      tx + Math.cos(a) * 46, ty + Math.sin(a) * 46 - 14,
+      tx + Math.cos(a) * 82, ty + Math.sin(a) * 40 + 26
+    );
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* ------------------------------- 球场 ---------------------------------- */
+function drawCourt(t) {
+  // 球场区（略亮的沙）
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(COURT_L - 40, FLOOR - 2);
+  ctx.lineTo(COURT_R + 40, FLOOR - 2);
+  ctx.lineTo(COURT_R + 80, H);
+  ctx.lineTo(COURT_L - 80, H);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,225,175,0.10)';
+  ctx.fill();
+  ctx.restore();
+
+  // 端线
+  ctx.strokeStyle = 'rgba(255,250,235,0.9)';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(COURT_L, FLOOR);
+  ctx.lineTo(COURT_R, FLOOR);
+  ctx.stroke();
+
+  // 端线小立柱
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,250,235,0.75)';
+  for (const x of [COURT_L, COURT_R]) {
+    ctx.beginPath();
+    ctx.moveTo(x, FLOOR);
+    ctx.lineTo(x, FLOOR - 26);
+    ctx.stroke();
+  }
+
+  // 场地阴影
+  const g = ctx.createLinearGradient(0, FLOOR, 0, H);
+  g.addColorStop(0, 'rgba(120,60,40,0.12)');
+  g.addColorStop(1, 'rgba(120,60,40,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(COURT_L, FLOOR, COURT_R - COURT_L, H - FLOOR);
+
+  // 网柱底座阴影
+  ctx.fillStyle = 'rgba(90,40,30,0.18)';
+  ctx.beginPath();
+  ctx.ellipse(NET_X, FLOOR + 4, 46, 9, 0, 0, 7);
+  ctx.fill();
+}
+
+/* ------------------------------- 球网 ---------------------------------- */
+function drawNet(t) {
+  const sag = Math.sin(t * 1.3) * 1.4;
+  const top = NET_TOP + sag;
+  const x0 = NET_X - 28, x1 = NET_X + 24;     // 网带的近端 / 远端（透视）
+  const topL = top + 2, topR = top - 6;
+  const botL = FLOOR, botR = FLOOR - 10;
+
+  // 后方网柱
+  ctx.fillStyle = '#9a9082';
+  ctx.fillRect(x1 + 4, topR - 8, 6, FLOOR - topR + 8);
+  ctx.fillStyle = '#6f665c';
+  ctx.fillRect(x1 + 4, topR - 8, 6, 6);
+
+  // 网面（透视梯形）
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(x0, topL);
+  ctx.lineTo(x1, topR);
+  ctx.lineTo(x1, botR);
+  ctx.lineTo(x0, botL);
+  ctx.closePath();
+  ctx.clip();
+
+  ctx.fillStyle = 'rgba(24,12,34,0.18)';
+  ctx.fillRect(x0 - 2, topR - 2, x1 - x0 + 4, FLOOR - topR + 4);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+  ctx.lineWidth = 1;
+  for (let x = x0; x <= x1 + 1; x += 7) {
+    ctx.beginPath(); ctx.moveTo(x, topR); ctx.lineTo(x, botR + 2); ctx.stroke();
+  }
+  for (let y = topR + 9; y < FLOOR; y += 12) {
+    const k = (y - topR) / (FLOOR - topR);
+    ctx.beginPath();
+    ctx.moveTo(x0, topL + (botL - topL) * k);
+    ctx.lineTo(x1, topR + (botR - topR) * k);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 白色网带（带一点下垂）
+  ctx.beginPath();
+  ctx.moveTo(x0 - 4, topL);
+  ctx.quadraticCurveTo((x0 + x1) / 2, topL + 6 + sag * 0.5, x1 + 4, topR);
+  ctx.lineTo(x1 + 4, topR + 13);
+  ctx.quadraticCurveTo((x0 + x1) / 2, topL + 19 + sag * 0.5, x0 - 4, topL + 13);
+  ctx.closePath();
+  ctx.fillStyle = '#fdfaf2';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(20,10,30,0.16)';
+  ctx.beginPath();
+  ctx.moveTo(x0 - 4, topL + 13);
+  ctx.quadraticCurveTo((x0 + x1) / 2, topL + 19 + sag * 0.5, x1 + 4, topR + 13);
+  ctx.lineTo(x1 + 4, topR + 10);
+  ctx.quadraticCurveTo((x0 + x1) / 2, topL + 16 + sag * 0.5, x0 - 4, topL + 10);
+  ctx.closePath();
+  ctx.fill();
+
+  // 前网柱
+  const pg = ctx.createLinearGradient(x0 - 12, 0, x0 + 2, 0);
+  pg.addColorStop(0, '#8a8073');
+  pg.addColorStop(0.45, '#efe8da');
+  pg.addColorStop(1, '#b3a899');
+  ctx.fillStyle = pg;
+  ctx.fillRect(x0 - 10, topL - 16, 8, FLOOR - topL + 16);
+  ctx.fillStyle = '#6f665c';
+  ctx.fillRect(x0 - 10, topL - 16, 8, 7);
+  // 柱底护垫
+  ctx.fillStyle = '#2a1a2e';
+  ctx.fillRect(x0 - 12, FLOOR - 14, 12, 14);
+  ctx.fillStyle = '#3a2440';
+  ctx.fillRect(x1 + 2, FLOOR - 12, 10, 12);
+}
+
+/* ------------------------------- 玩家 ---------------------------------- */
+const PAL = {
+  left: { skin: '#f3c79d', skin2: '#d9a97e', hair: '#2a1a17', jersey: '#22d3a8', jersey2: '#0e9078', shorts: '#123742', shoe: '#fff8ea', num: '#07332c' },
+  right: { skin: '#e9b183', skin2: '#c98f66', hair: '#181320', jersey: '#ff5f6d', jersey2: '#c52d49', shorts: '#3a1730', shoe: '#ffe9d6', num: '#3a0a16' }
+};
+
+function limb(x1, y1, x2, y2, w, color) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = w;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+}
+
+function drawPlayer(p, t) {
+  const pal = PAL[p.side];
+  const lift = FLOOR - p.y;
+  const sh = clamp(1 - lift / 340, 0.35, 1);
+  const S = p.h / 76;
+
+  // 影子
+  ctx.save();
+  ctx.fillStyle = 'rgba(70,30,50,' + (0.30 * sh) + ')';
+  ctx.beginPath();
+  ctx.ellipse(p.x, FLOOR + 3, 30 * sh * S, 8 * sh * S, 0, 0, 7);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.scale(S, S);
+  const face = p.sg;
+  const air = !p.onGround;
+  const run = Math.sin(p.runPhase) * Math.min(1, Math.abs(p.vx) / 240);
+  const swing = p.swing > 0 ? Math.sin((1 - p.swing / 0.28) * Math.PI) : 0;
+
+  // 后腿
+  const backFootX = air ? -face * 8 : -face * 9 + run * 11;
+  const backFootY = air ? -12 : 0;
+  limb(-face * 3, -24, backFootX * 0.65, air ? -8 : -13, 10, pal.skin2);
+  limb(backFootX * 0.65, air ? -8 : -13, backFootX, backFootY, 9, pal.skin2);
+  // 后脚
+  ctx.fillStyle = pal.shoe;
+  ctx.beginPath(); ctx.ellipse(backFootX, backFootY - 2, 8, 4, 0, 0, 7); ctx.fill();
+
+  // 后臂
+  const backHandX = swing > 0 ? -face * 6 : -face * 12;
+  const backHandY = air ? -64 : (swing > 0 ? -36 : -52);
+  limb(-face * 7, -52, backHandX, backHandY, 8, pal.skin2);
+
+  // 躯干
+  const jg = ctx.createLinearGradient(-14, -58, 14, -18);
+  jg.addColorStop(0, pal.jersey);
+  jg.addColorStop(1, pal.jersey2);
+  ctx.fillStyle = jg;
+  ctx.beginPath();
+  ctx.ellipse(0, -41, 14.5, 22, 0, 0, 7);
+  ctx.fill();
+
+  // 短裤
+  ctx.fillStyle = pal.shorts;
+  ctx.beginPath();
+  ctx.ellipse(0, -21, 13.5, 9, 0, 0, 7);
+  ctx.fill();
+
+  // 号码
+  text(String(p.side === 'left' ? 7 : 9), face * 3, -44, 13, pal.num, 'center', '800');
+
+  // 前腿
+  const frontFootX = air ? face * 10 : face * 9 - run * 11;
+  const frontFootY = air ? -6 : 0;
+  limb(face * 3, -24, frontFootX * 0.65, air ? -10 : -13, 10, pal.skin);
+  limb(frontFootX * 0.65, air ? -10 : -13, frontFootX, frontFootY, 9, pal.skin);
+  ctx.fillStyle = pal.shoe;
+  ctx.beginPath(); ctx.ellipse(frontFootX, frontFootY - 2, 8, 4, 0, 0, 7); ctx.fill();
+
+  // 头
+  ctx.fillStyle = pal.skin;
+  ctx.beginPath(); ctx.arc(face * 2, -64, 11, 0, 7); ctx.fill();
+  // 头发
+  ctx.fillStyle = pal.hair;
+  ctx.beginPath();
+  ctx.arc(face * 2, -66, 11.5, Math.PI * 1.02, Math.PI * 1.98);
+  ctx.fill();
+  // 眼睛
+  ctx.fillStyle = '#221318';
+  ctx.beginPath(); ctx.arc(face * 7, -63, 1.8, 0, 7); ctx.fill();
+
+  // 前臂 + 手
+  const handX = air ? face * 22 : (swing > 0 ? face * 34 : face * 17);
+  const handY = air ? -84 : (swing > 0 ? -58 + swing * 6 : -67);
+  limb(face * 7, -52, handX, handY, 8.5, pal.skin);
+  ctx.fillStyle = pal.skin;
+  ctx.beginPath(); ctx.arc(handX, handY, 4.6, 0, 7); ctx.fill();
+
+  // 击球光效
+  if (p.swing > 0.05) {
+    ctx.strokeStyle = 'rgba(255,240,190,' + (p.swing * 2.2) + ')';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(handX, handY, 13 + (0.28 - p.swing) * 40, -0.9, 0.9);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/* ------------------------------- 球 ------------------------------------ */
+function drawBall(t) {
+  const h = clamp(1 - (FLOOR - ball.y) / 900, 0.15, 1);
+
+  // 影子
+  ctx.fillStyle = 'rgba(70,30,50,' + (0.26 * h) + ')';
+  ctx.beginPath();
+  ctx.ellipse(ball.x, FLOOR + 3, BALL_R * 1.15 * h, BALL_R * 0.38 * h, 0, 0, 7);
+  ctx.fill();
+
+  // 残影
+  for (let i = 0; i < ball.trail.length; i++) {
+    const q = ball.trail[i];
+    const k = i / ball.trail.length;
+    ctx.fillStyle = 'rgba(255,240,200,' + (k * 0.16) + ')';
+    ctx.beginPath();
+    ctx.arc(q.x, q.y, BALL_R * (0.25 + 0.55 * k), 0, 7);
+    ctx.fill();
+  }
+
+  // 可击球提示
+  if (G.state === 'rally') {
+    const l = P.left, r = P.right;
+    const who = canHitBall(l) ? l : (canHitBall(r) ? r : null);
+    if (who) {
+      const pulse = 0.5 + Math.sin(t * 14) * 0.35;
+      ctx.strokeStyle = 'rgba(255,225,130,' + pulse + ')';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, BALL_R + 9 + Math.sin(t * 14) * 2, 0, 7);
+      ctx.stroke();
+    }
+  }
+
+  ctx.save();
+  ctx.translate(ball.x, ball.y);
+  // 冲击挤压：沿受力方向压扁，回弹时拉伸
+  if (ball.squash > 0.01) {
+    const s = ball.squash;
+    ctx.rotate(ball.squashA);
+    ctx.scale(1 - 0.26 * s, 1 + 0.22 * s);
+    ctx.rotate(-ball.squashA);
+  }
+  ctx.rotate(ball.rot);
+
+  const g = ctx.createRadialGradient(-4, -5, 2, 0, 0, BALL_R + 3);
+  g.addColorStop(0, '#fffdf6');
+  g.addColorStop(0.65, '#ffeec4');
+  g.addColorStop(1, '#e0b06a');
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, 7);
+  ctx.fillStyle = g; ctx.fill();
+
+  ctx.save();
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, 7); ctx.clip();
+  ctx.globalAlpha = 0.8;
+  ctx.fillStyle = '#2f74b5';
+  ctx.beginPath(); ctx.ellipse(-BALL_R * 0.62, 0, BALL_R * 0.55, BALL_R * 1.15, 0.35, 0, 7); ctx.fill();
+  ctx.fillStyle = '#f0b23c';
+  ctx.beginPath(); ctx.ellipse(BALL_R * 0.66, BALL_R * 0.15, BALL_R * 0.45, BALL_R * 1.1, -0.3, 0, 7); ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R * 0.98, 0.6, 2.4); ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath(); ctx.arc(-4.5, -5, 2.6, 0, 7); ctx.fill();
+
+  ctx.restore();
+}
+
+/* ------------------------------ 落点提示 ------------------------------- */
+function drawAimReticle() {
+  if (G.mode !== 'match' || G.state !== 'rally') return;
+  const p = P.left;
+  const next = (G.touchSide === p.side ? G.touches + 1 : 1);
+  if (ball.x > NET_X - 10) return;
+  if (next < 3 && input.soft) return;      // 起球时不显示过网落点
+
+  const hx = p.x, hy = p.y - p.h * 0.9 - (p.onGround ? 0 : 14);
+  const dx = ball.x - hx, dy = ball.y - hy;
+  const dist = Math.sqrt(dx * dx + dy * dy);
+  const near = clamp(1.2 - dist / 320, 0.42, 1);   // 越接近击球点越亮
+
+  const aim = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  const tx = clamp(NET_X + p.sg * (TUNE.spikeDist + aim * 240), NET_X + 110, COURT_R - 60);
+  const pulse = 0.55 + Math.sin(G.t * 10) * 0.3;
+  const col = 'rgba(255,209,102,' + (pulse * near).toFixed(2) + ')';
+
+  ctx.save();
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.ellipse(tx, FLOOR + 1, 26, 8, 0, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(tx, FLOOR + 1, 9, 3, 0, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(tx, FLOOR - 10); ctx.lineTo(tx, FLOOR - 2); ctx.stroke();
+  // 标签底衬，保证在沙地上也能看清
+  ctx.fillStyle = 'rgba(12,6,24,0.55)';
+  rr(tx - 38, FLOOR - 40, 76, 20, 10); ctx.fill();
+  text(p.onGround ? '回球落点' : '扣杀落点', tx, FLOOR - 30, 12, col, 'center', '800');
+  // 瞄准方向提示
+  if (aim !== 0) {
+    text(aim > 0 ? '→' : '←', tx + aim * 50, FLOOR - 2, 15, col, 'center', '800');
+  }
+  ctx.restore();
+}
+
+// 头顶提示本拍会怎么打
+function drawNextAction() {
+  if (G.mode !== 'match' || G.state !== 'rally') return;
+  const p = P.left;
+  if (ball.x > NET_X + 10) return;
+  const next = (G.touchSide === p.side ? G.touches + 1 : 1);
+  const soft = next < 3 && input.soft;
+  const spike = !p.onGround && ball.y < NET_TOP - 8;
+  const label = soft ? (next === 1 ? '起球' : '二传') : (spike ? '扣杀' : '过网');
+  const col = soft ? '#9dc2ff' : (spike ? '#ffd166' : '#9dffe0');
+  const y = Math.max(150, p.y - p.h - 20);
+
+  ctx.save();
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = 'rgba(12,6,24,0.55)';
+  rr(p.x - 38, y - 13, 76, 24, 12); ctx.fill();
+  ctx.strokeStyle = soft ? 'rgba(157,194,255,0.45)' : (spike ? 'rgba(255,209,102,0.55)' : 'rgba(110,242,200,0.35)');
+  ctx.lineWidth = 1.2;
+  rr(p.x - 38, y - 13, 76, 24, 12); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(p.x - 5, y + 11); ctx.lineTo(p.x, y + 16); ctx.lineTo(p.x + 5, y + 11);
+  ctx.fillStyle = 'rgba(12,6,24,0.55)'; ctx.fill();
+  text(label, p.x, y - 1, 13, col, 'center', '800');
+  ctx.restore();
+}
+
+function drawLandingHint() {
+  if (G.state !== 'rally') return;
+  if (ball.vy <= 0 && ball.y < FLOOR - 200) return;
+  const land = predictLanding();
+  if (!land || land.t > 2.4) return;
+  const x = land.x;
+  const inCourt = x > COURT_L && x < COURT_R;
+  const onLeft = x < NET_X;
+  const humanSide = onLeft;
+  if (!humanSide) return;
+
+  const pulse = 0.55 + Math.sin(G.t * 8) * 0.25;
+  const col = inCourt ? 'rgba(110,242,200,' + pulse + ')' : 'rgba(255,120,130,' + pulse + ')';
+  ctx.save();
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.ellipse(clamp(x, 20, W - 20), FLOOR + 2, 26, 8, 0, 0, 7);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(clamp(x, 20, W - 20), FLOOR + 2, 12, 4, 0, 0, 7);
+  ctx.stroke();
+  if (!inCourt) text('OUT', clamp(x, 40, W - 40), FLOOR - 22, 14, 'rgba(255,120,130,0.9)', 'center', '800');
+  ctx.restore();
+}
+
+/* ------------------------------- 粒子 ---------------------------------- */
+function drawParticles() {
+  for (const p of particles) {
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * (0.4 + a * 0.6), 0, 7);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawRings() {
+  if (!rings.length) return;
+  ctx.save();
+  for (const r of rings) {
+    const k = 1 - r.life / r.max;
+    const a = clamp(r.life / r.max, 0, 1);
+    ctx.globalAlpha = a * 0.9;
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 1.5 + 5 * (1 - k);
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, 10 + k * 74 * r.size, 0, 7);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+function drawFloats() {
+  for (const f of floats) {
+    const a = clamp(f.life / f.max, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.72)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 2;
+    text(f.text, f.x, f.y, f.size, f.color, 'center', '800');
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* -------------------------------- HUD ---------------------------------- */
+function drawHUD(t) {
+  if (G.mode === 'demo') return;
+
+  // 记分牌
+  const pw = 392, ph = 84, px = W / 2 - pw / 2, py = 18;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.45)';
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = 'rgba(22,12,38,0.74)';
+  rr(px, py, pw, ph, 16); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = 1.5;
+  rr(px, py, pw, ph, 16); ctx.stroke();
+
+  ctx.fillStyle = 'rgba(110,242,200,0.85)';
+  rr(px + 18, py + 20, 4, 44, 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,128,149,0.85)';
+  rr(px + pw - 22, py + 20, 4, 44, 2); ctx.fill();
+
+  text('YOU', px + 78, py + 27, 15, '#6ef2c8', 'center', '800');
+  text('CPU', px + pw - 78, py + 27, 15, '#ff8095', 'center', '800');
+  shadowText(String(G.scores.left), px + 78, py + 59, 38, '#eafff8', 'center', 16);
+  shadowText(String(G.scores.right), px + pw - 78, py + 59, 38, '#fff0f2', 'center', 16);
+  text(':', W / 2, py + 55, 30, 'rgba(255,255,255,0.35)', 'center', '700');
+  text('先到 15 分 · 领先 2 分', W / 2, py + 78, 11, 'rgba(255,255,255,0.42)', 'center', '600');
+
+  // 触球指示
+  const myT = G.touchSide === 'left' ? G.touches : 0;
+  const showT = G.state === 'rally' || G.state === 'serve';
+  if (showT) {
+    const bx = 40, by = 36;
+    text('触球', bx, by - 16, 12, 'rgba(255,255,255,0.5)', 'left', '700');
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.arc(bx + 8 + i * 20, by, 7, 0, 7);
+      ctx.fillStyle = i < myT ? '#6ef2c8' : 'rgba(255,255,255,0.14)';
+      ctx.fill();
+      if (i < myT) {
+        ctx.strokeStyle = 'rgba(110,242,200,0.4)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 难度 / 状态
+  text(DIFF[G.diff].name, W - 40, 32, 13, 'rgba(255,255,255,0.45)', 'right', '700');
+  text('往返 ' + G.crosses, W - 40, 54, 13, 'rgba(255,255,255,0.30)', 'right', '600');
+
+  // 发球蓄力条
+  if (G.state === 'serve' && G.server === 'left') {
+    const p = P.left;
+    const bw = 108, bh = 12, bx = p.x - bw / 2, by = p.y - 168;
+    ctx.fillStyle = 'rgba(10,5,20,0.6)';
+    rr(bx - 4, by - 4, bw + 8, bh + 8, 7); ctx.fill();
+    const grd = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    grd.addColorStop(0, '#6ef2c8');
+    grd.addColorStop(0.6, '#ffd166');
+    grd.addColorStop(1, '#ff5f6d');
+    ctx.fillStyle = grd;
+    rr(bx, by, bw * clamp(G.serveCharge, 0, 1), bh, 5); ctx.fill();
+
+    // 满蓄力高亮
+    if (G.serveCharge > 0.86) {
+      const k = (G.serveCharge - 0.86) / 0.14;
+      ctx.save();
+      ctx.shadowColor = 'rgba(255,220,120,0.95)';
+      ctx.shadowBlur = 14 + k * 12;
+      ctx.strokeStyle = 'rgba(255,240,190,' + (0.5 + 0.5 * Math.sin(G.t * 22)) + ')';
+      ctx.lineWidth = 2;
+      rr(bx, by, bw, bh, 5); ctx.stroke();
+      ctx.restore();
+      text('MAX', bx + bw + 16, by + bh / 2, 11, 'rgba(255,225,150,0.9)', 'left', '800');
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 1;
+    rr(bx, by, bw, bh, 5); ctx.stroke();
+    text('蓄力 · 松开 J 发球', p.x, by - 20, 13, 'rgba(255,255,255,0.7)', 'center', '700');
+  } else if (G.state === 'serve' && G.server === 'right') {
+    text('AI 发球…', W / 2, 150, 16, 'rgba(255,255,255,0.4)', 'center', '700');
+  }
+
+  // 底部提示
+  const hy = H - 34;
+  ctx.fillStyle = 'rgba(10,5,20,0.36)';
+  rr(W / 2 - 330, hy - 20, 660, 38, 19); ctx.fill();
+  text('A/D 移动   W/空格 起跳   J 击球/发球   按住 S 起球   空中 ←→ 瞄准   P 暂停', W / 2, hy - 1, 12, 'rgba(255,255,255,0.55)', 'center', '600');
+
+  // 得分横幅
+  if (G.banner) {
+    const b = G.banner;
+    const k = clamp(b.t / b.max, 0, 1);
+    const inK = clamp((1 - k) * 5, 0, 1);
+    const alpha = Math.min(1, k * 2.2);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(W / 2, 236);
+    const sc = 0.85 + inK * 0.15;
+    ctx.scale(sc, sc);
+    ctx.fillStyle = 'rgba(12,6,24,0.52)';
+    rr(-196, -48, 392, 108, 24); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+    ctx.lineWidth = 1.5;
+    rr(-196, -48, 392, 108, 24); ctx.stroke();
+    ctx.shadowColor = b.color;
+    ctx.shadowBlur = 22;
+    text(b.text, 0, 0, 52, b.color, 'center', '900');
+    ctx.shadowBlur = 0;
+    text(b.sub, 0, 42, 18, 'rgba(255,255,255,0.78)', 'center', '700');
+    ctx.restore();
+  }
+}
+
+/* -------------------------------- 菜单 --------------------------------- */
+function diffRect(i) {
+  const w = 150, h = 52, gap = 18;
+  const total = 3 * w + 2 * gap;
+  return { x: W / 2 - total / 2 + i * (w + gap), y: 310, w, h };
+}
+
+function drawMenu(t) {
+  // 遮罩
+  const g = ctx.createRadialGradient(W / 2, H / 2, 120, W / 2, H / 2, 780);
+  g.addColorStop(0, 'rgba(8,4,16,0.55)');
+  g.addColorStop(1, 'rgba(6,2,12,0.86)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // 面板
+  const pw = 800, ph = 560, px = W / 2 - pw / 2, py = 84;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.6)';
+  ctx.shadowBlur = 50;
+  ctx.fillStyle = 'rgba(20,10,36,0.78)';
+  rr(px, py, pw, ph, 26); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 1.5;
+  rr(px, py, pw, ph, 26); ctx.stroke();
+
+  // 标题
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = '900 72px "Trebuchet MS","Arial Black",sans-serif';
+  const tg = ctx.createLinearGradient(0, 130, 0, 200);
+  tg.addColorStop(0, '#fff3cf');
+  tg.addColorStop(0.5, '#ffd166');
+  tg.addColorStop(1, '#ff8a5c');
+  ctx.fillStyle = tg;
+  ctx.shadowColor = 'rgba(255,160,80,0.55)';
+  ctx.shadowBlur = 32;
+  ctx.fillText('SPIKE BEACH', W / 2, 186);
+  ctx.restore();
+
+  text('沙滩排球 · 核心循环演示', W / 2, 234, 18, 'rgba(255,255,255,0.6)', 'center', '600');
+
+  // 难度
+  text('难度', W / 2, 292, 13, 'rgba(255,255,255,0.42)', 'center', '700');
+  for (let i = 0; i < 3; i++) {
+    const r = diffRect(i);
+    const on = DIFF_ORDER[i] === G.diff;
+    ctx.fillStyle = on ? 'rgba(110,242,200,0.16)' : 'rgba(255,255,255,0.05)';
+    rr(r.x, r.y, r.w, r.h, 14); ctx.fill();
+    ctx.strokeStyle = on ? 'rgba(110,242,200,0.85)' : 'rgba(255,255,255,0.13)';
+    ctx.lineWidth = on ? 2 : 1.4;
+    rr(r.x, r.y, r.w, r.h, 14); ctx.stroke();
+    text(DIFF_ORDER[i].toUpperCase() + '  ' + DIFF[DIFF_ORDER[i]].name, r.x + r.w / 2, r.y + r.h / 2 + 1, 15,
+      on ? '#9dffe0' : 'rgba(255,255,255,0.55)', 'center', '700');
+  }
+
+  // 核心循环图
+  const cy = 414;
+  text('核心循环', W / 2, cy - 22, 12, 'rgba(255,255,255,0.35)', 'center', '700');
+  const steps = ['发球', '接球', '扣杀', '得分'];
+  const sw = 104, gap = 36, totalW = steps.length * sw + (steps.length - 1) * gap;
+  for (let i = 0; i < steps.length; i++) {
+    const x = W / 2 - totalW / 2 + i * (sw + gap);
+    const glow = 0.5 + Math.sin(t * 2 - i * 0.7) * 0.5;
+    const last = i === steps.length - 1;
+    ctx.fillStyle = last ? 'rgba(255,209,102,0.13)' : 'rgba(110,242,200,' + (0.05 + glow * 0.07) + ')';
+    rr(x, cy, sw, 34, 17); ctx.fill();
+    ctx.strokeStyle = last ? 'rgba(255,209,102,0.5)' : 'rgba(110,242,200,' + (0.2 + glow * 0.35) + ')';
+    ctx.lineWidth = 1.3;
+    rr(x, cy, sw, 34, 17); ctx.stroke();
+    text(steps[i], x + sw / 2, cy + 18, 14, last ? '#ffe6a8' : 'rgba(235,255,248,0.9)', 'center', '700');
+    if (i < steps.length - 1) {
+      text('›', x + sw + gap / 2, cy + 17, 20, 'rgba(255,255,255,0.3)', 'center', '700');
+    }
+  }
+  text('任意一拍都能直接打回对方 · 按住 S 可先起球组织', W / 2, 474, 12, 'rgba(255,255,255,0.42)', 'center', '600');
+
+  // 开始提示
+  const pulse = 0.6 + Math.sin(t * 4) * 0.4;
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,220,140,' + (0.5 * pulse) + ')';
+  ctx.shadowBlur = 24;
+  text('按  空格 / 回车  开始比赛', W / 2, 512, 22, 'rgba(255,240,205,' + (0.65 + pulse * 0.35) + ')', 'center', '800');
+  ctx.restore();
+  text('也可点击屏幕开始', W / 2, 534, 12, 'rgba(255,255,255,0.3)', 'center', '600');
+
+  // 操作说明
+  const ctrl = [
+    ['A / D', '左右移动'],
+    ['W / 空格', '起跳'],
+    ['J', '击球 / 蓄力发球'],
+    ['S / ↓', '起球（留在本场）'],
+    ['P · R', '暂停 · 重开'],
+    ['M', '静音']
+  ];
+  for (let i = 0; i < ctrl.length; i++) {
+    const col = i % 2, row = Math.floor(i / 2);
+    const x = W / 2 - 250 + col * 260;
+    const y = 560 + row * 24;
+    text(ctrl[i][0], x, y, 13, 'rgba(110,242,200,0.85)', 'right', '800');
+    text(ctrl[i][1], x + 14, y, 13, 'rgba(255,255,255,0.5)', 'left', '600');
+  }
+
+  text('先到 15 分 · 领先 2 分获胜 · 每边最多 3 拍', W / 2, 628, 11.5, 'rgba(255,255,255,0.28)', 'center', '600');
+}
+
+/* ------------------------------- 结算 ---------------------------------- */
+function drawGameOver(t) {
+  ctx.fillStyle = 'rgba(8,4,16,0.74)';
+  ctx.fillRect(0, 0, W, H);
+
+  const win = G.winner === 'left';
+  const col = win ? '#6ef2c8' : '#ff8095';
+  ctx.save();
+  ctx.shadowColor = col;
+  ctx.shadowBlur = 36;
+  text(win ? 'VICTORY' : 'DEFEAT', W / 2, 250, 82, col, 'center', '900');
+  ctx.restore();
+  text(win ? '你赢下了这场比赛' : 'AI 赢下了这场比赛', W / 2, 312, 20, 'rgba(255,255,255,0.65)', 'center', '600');
+
+  text(G.scores.left + '  :  ' + G.scores.right, W / 2, 386, 56, '#fff', 'center', '800');
+  text('最长回合 ' + G.stats.maxRally + ' 次触球 · 扣杀 ' + G.stats.spikes + ' 次 · ACE ' + G.stats.aces + ' 次',
+    W / 2, 440, 15, 'rgba(255,255,255,0.42)', 'center', '600');
+
+  const pulse = 0.6 + Math.sin(t * 4) * 0.4;
+  text('按 空格 / R  再战一局', W / 2, 520, 20, 'rgba(255,240,205,' + (0.6 + pulse * 0.4) + ')', 'center', '800');
+  text('按 1 / 2 / 3 切换难度后自动重开', W / 2, 556, 12.5, 'rgba(255,255,255,0.3)', 'center', '600');
+}
+
+function drawPause() {
+  ctx.fillStyle = 'rgba(8,4,16,0.66)';
+  ctx.fillRect(0, 0, W, H);
+  text('PAUSED', W / 2, H / 2 - 24, 64, '#fff', 'center', '900');
+  text('按 P 继续 · 按 R 重开', W / 2, H / 2 + 40, 17, 'rgba(255,255,255,0.55)', 'center', '600');
+}
+
+/* ------------------------------- 循环 ---------------------------------- */
+let last = 0, acc = 0;
+function frame(ts) {
+  if (!last) last = ts;
+  let dt = (ts - last) / 1000;
+  last = ts;
+  dt = Math.min(dt, 0.05);
+  // 赛点慢动作
+  let scale = 1;
+  if (G.slowT > 0) { G.slowT = Math.max(0, G.slowT - dt); scale = 0.35; }
+  acc += dt * scale;
+  const HSTEP = 1 / 120;
+  let guard = 0;
+  while (acc >= HSTEP && guard++ < 10) {
+    step(HSTEP);
+    acc -= HSTEP;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+/* ------------------------------- 启动 ---------------------------------- */
+resize();
+startDemo();
+requestAnimationFrame(frame);
+
+// 开发/截图用：?play=normal&t=6 直接开局并快进
+try {
+  const q = new URLSearchParams(location.search);
+  if (q.has('play')) {
+    startMatch(q.get('play') || 'normal');
+    const warm = Math.min(120, parseFloat(q.get('t') || '0') || 0);
+    const auto = q.has('bot');        // 演示/截图用：让玩家侧自动打球
+    for (let i = 0; i < warm * 120; i++) {
+      input.hitHeld = auto ? ((G.state === 'serve' && G.server === 'left') ? (i % 90) < 38 : false) : (i < 40);
+      if (auto && i > 60) {
+        const p = P.left;
+        const land = predictLanding();
+        const tx = (land && G.state === 'rally') ? land.x : 430;
+        input.left = p.x > tx + 10;
+        input.right = p.x < tx - 10;
+        if (canHitBall(p)) { input.hitBuf = 0.22; input.aim = 0; }
+        if (p.onGround && ball.vy > 0 && ball.y > 250 && ball.y < 470 &&
+            Math.abs(ball.x - p.x) < 165 && ball.x > NET_X - 320) {
+          input.jumpBuf = 0.16;
+        }
+      }
+      step(1 / 120);
+    }
+    input.hitHeld = false;
+    input.left = input.right = false;
+  }
+  if (q.has('over')) {
+    startMatch(q.get('over') || 'normal');
+    G.scores.left = 15; G.scores.right = 12;
+    G.winner = 'left';
+    G.state = 'over';
+    G.stats.maxRally = 14; G.stats.spikes = 9; G.stats.aces = 2;
+  }
+} catch (e) { /* ignore */ }
+
+// 调试/自动化测试接口
+window.__VOLLEY__ = {
+  G, P, ball, input, step, draw, startMatch, startDemo, startServe,
+  predictLanding, canHitBall, doHit, DIFF, DIFF_ORDER, TUNE,
+  CONST: { W, H, FLOOR, NET_X, NET_TOP, COURT_L, COURT_R, BALL_R }
+};
+})();
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
